@@ -1,0 +1,133 @@
+name: Deploy & Run Plutus Agent
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Mode d'exécution"
+        required: true
+        default: "verify"
+        type: choice
+        options:
+          - verify
+          - check-readiness
+          - deploy-vps
+      custom_command:
+        description: "Commande CLI optionnelle (ex: plutus-agent --version)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plutus-deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-and-run:
+    name: Verify / Check Readiness
+    if: ${{ inputs.mode == 'verify' || inputs.mode == 'check-readiness' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@eb1897b8dc4b5d5bfe39a428a8f2304605e0983c # v7.0.0
+
+      - name: Set up Python 3.11
+        run: uv python install 3.11
+
+      - name: Install plutus-agent
+        run: |
+          uv venv .venv --python 3.11
+          source .venv/bin/activate
+          uv pip install "setuptools<81" wheel
+          uv pip install --no-build-isolation -e ".[all]"
+
+      - name: Verify CLI installation
+        run: |
+          source .venv/bin/activate
+          plutus-agent --version
+
+      - name: Check trade readiness
+        if: ${{ inputs.mode == 'check-readiness' }}
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          ACP_AGENT_WALLET: ${{ secrets.ACP_AGENT_WALLET }}
+          HL_API_WALLET_ADDRESS: ${{ secrets.HL_API_WALLET_ADDRESS }}
+          HL_API_WALLET_KEY: ${{ secrets.HL_API_WALLET_KEY }}
+        run: |
+          source .venv/bin/activate
+          if [ -f scripts/check_trade_readiness.py ]; then
+            python scripts/check_trade_readiness.py
+          else
+            echo "scripts/check_trade_readiness.py introuvable."
+          fi
+
+      - name: Run custom command
+        if: ${{ inputs.custom_command != '' }}
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          ACP_AGENT_WALLET: ${{ secrets.ACP_AGENT_WALLET }}
+          HL_API_WALLET_ADDRESS: ${{ secrets.HL_API_WALLET_ADDRESS }}
+          HL_API_WALLET_KEY: ${{ secrets.HL_API_WALLET_KEY }}
+        run: |
+          source .venv/bin/activate
+          eval "${{ inputs.custom_command }}"
+
+  deploy-vps:
+    name: Deploy to VPS (PM2)
+    if: ${{ inputs.mode == 'deploy-vps' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Validate VPS secrets
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          if [ -z "$VPS_HOST" ] || [ -z "$VPS_USER" ] || [ -z "$VPS_SSH_KEY" ]; then
+            echo "::error::Secrets manquants : configurez VPS_HOST, VPS_USER et VPS_SSH_KEY dans Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
+      - name: Deploy via SSH and reload PM2
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -p "$VPS_PORT" -H "$VPS_HOST" >> ~/.ssh/known_hosts
+
+          ssh -i ~/.ssh/id_deploy -p "$VPS_PORT" "$VPS_USER@$VPS_HOST" << 'EOF'
+            set -euo pipefail
+            REPO_DIR="$HOME/plutus-agent"
+            if [ ! -d "$REPO_DIR" ]; then
+              git clone https://github.com/digrekarlito11-eng/plutus-agent.git "$REPO_DIR"
+            fi
+            cd "$REPO_DIR"
+            git fetch origin main
+            git checkout main
+            git pull --ff-only origin main
+            uv venv .venv --python 3.11 --allow-existing
+            source .venv/bin/activate
+            uv pip install "setuptools<81" wheel
+            uv pip install --no-build-isolation -e ".[all]"
+            pm2 startOrReload ecosystem.config.js --update-env
+            pm2 save
+            pm2 status
+          EOF
